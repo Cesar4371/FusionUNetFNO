@@ -1,0 +1,119 @@
+# Training queue (run plan of 2026-11-07/08).
+# Each stage runs its jobs one after another: python runs/run_queue.py <stage>
+# A job is skipped when its weights file already exists, so a stopped queue resumes.
+# Seeds: training.seeds of configs/fufno.yaml unless a job gives `seeds`.
+
+stages:
+  # 1. Choose the design: FUFNO 12, one seed each, judged on validation loss only.
+  #    Files are tagged "design" so they don't collide with the reported runs.
+  design:
+    seeds: [42]
+    tag: design
+    jobs:
+      - {fufno: full}
+      - {fufno: modes_auto}
+      - {fufno: anti_alias}
+      - {fufno: no_aux_head}
+      - {fufno: full, norm: peak}           # full with peak instead of z-score input normalization
+      - {fufno: no_aux_modes_auto}          # combo of the two best design options
+
+  # 2. Reported runs, on the final design. Before starting: write the chosen
+  #    design into configs/fufno.yaml (model section or the `full` case), because
+  #    every case below is built on it.
+  reported:
+    jobs:
+      - {fufno: full}                       # FUFNO 12, also cutoff case B
+      - {fufno: full, variant: 16}          # FUFNO 16
+      - {fufno: full, variant: 6}           # FUFNO 6
+      - {fufno: spec_off}
+      - {fufno: gate_off}
+      - {fufno: spec_off_matched}
+      - {fufno: fufno_0}
+      - {fufno: cutoff_low}                 # cutoff case A
+      - {fufno: cutoff_nyquist}             # cutoff case C
+      - {fufno: aux_head}                   # third output added back (design dropped it, 2026-11-11)
+      - {fufno: original, seeds: [42]}      # paper's model (models/FU_original.py), one run
+
+  # 3. Baselines, retrained from scratch on the same data (independent of the design).
+  baselines:
+    jobs:
+      - {baseline: phasenet}
+      - {baseline: eqtransformer}
+      - {baseline: gpd}
+
+  # 4. Rerun of 2026-11-17:
+  #    12_aux_head_42 stopped at epoch 75 because of min_delta 1e-5. Same file names as
+  #    the reported run, so first add -md1e-5 to the old files (the queue skips a job whose weights exist).
+  rerun:
+    jobs:
+      - {fufno: aux_head, seeds: [42], min_delta: 0}
+
+  # Checks that every script runs (2 epochs, 256 windows), files tagged "smoke".
+  smoke:
+    seeds: [42]
+    jobs:
+      - {fufno: full}
+      - {fufno: original}
+      - {baseline: phasenet}
+      - {baseline: eqtransformer}
+      - {baseline: gpd}
+      - {fufno: full, aug: [shift, crop]}           # 2026-11-21: the retrain settings
+      - {fufno: original, aug: [shift, crop]}
+      - {baseline: phasenet, aug: [shift, crop]}
+      - {baseline: eqtransformer, aug: [shift, crop]}
+      - {baseline: gpd, aug: [shift, crop]}
+      - {baseline: arru, aug: [shift, crop]}        # 2026-12-01: ARRU and EPick ports
+      - {baseline: epick, aug: [shift, crop]}
+
+  # 5. Retrain of 2026-11-21: every reported
+  #    run and baseline with the random shift (data.shift) and the random crop (data.crop),
+  #    ETHZ train/val offset, edge labels and min_delta 0. File names get "-shift-crop"
+  #    (e.g. 12_full-shift-crop_42), so the earlier weights stay as the no-augmentation reference.
+  #    Rebuild the cache first (rm -r cache; python runs/cache_windows.py), then smoke.
+  #    Two PCs: python runs/run_queue.py reported_aug baselines_aug --part K/2
+  reported_aug:
+    aug: [shift, crop]
+    jobs:
+      - {fufno: full}
+      - {fufno: full, variant: 16}
+      - {fufno: full, variant: 6}
+      - {fufno: spec_off}
+      - {fufno: gate_off}
+      - {fufno: spec_off_matched}
+      - {fufno: fufno_0}
+      - {fufno: cutoff_low}
+      - {fufno: cutoff_nyquist}
+      - {fufno: aux_head}
+      - {fufno: original, seeds: [42]}
+
+  baselines_aug:
+    aug: [shift, crop]
+    jobs:
+      - {baseline: phasenet}
+      - {baseline: eqtransformer}
+      - {baseline: gpd}
+
+  # 6. ARRU and EPick (2026-12-01; Reviewer 1: attention / multiscale U-Net pickers under a common
+  #    protocol). PyTorch ports in models/arru.py, models/epick.py; settings in runs/baselines.yaml.
+  #    Same data, split, augmentation (shift + crop) and seeds as baselines_aug. One model per machine:
+  #      machine 1: python runs/run_queue.py arru_aug
+  #      machine 2: python runs/run_queue.py epick_aug
+  arru_aug:
+    aug: [shift, crop]
+    jobs:
+      - {baseline: arru}
+  epick_aug:
+    aug: [shift, crop]
+    jobs:
+      - {baseline: epick}
+
+  # 7. Original layer, seeds 43 and 44 (2026-12-09): reviewers ask for >= 3 seeds on every
+  #    reported number, and reported_aug ran `original` with seed 42 only. Same settings as
+  #    reported_aug (shift + crop). Kept out of reported_aug so its --part division (used by
+  #    eval_test.py) does not change. Round-robin: seed 43 -> part 1, seed 44 -> part 2.
+  #      machine 1: python runs/run_queue.py original_aug --part 1/2
+  #      machine 2: python runs/run_queue.py original_aug --part 2/2
+  original_aug:
+    aug: [shift, crop]
+    jobs:
+      - {fufno: original, seeds: [43, 44]}

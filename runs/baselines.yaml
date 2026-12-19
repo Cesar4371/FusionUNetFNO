@@ -1,0 +1,73 @@
+# Baseline retraining settings (decided 2026-11-08): from scratch, input
+# normalized as SeisBench `annotate` does (each model's annotate_batch_pre),
+# settings from the original papers / code. Data, split, augmentation and seeds
+# come from configs/fufno.yaml, so every model sees the same windows.
+# Best weights = lowest validation loss (validation every epoch), as for FUFNO.
+#
+# Sources (checked 2026-11-08):
+#   PhaseNet: AI4EPS/PhaseNet phasenet/train.py defaults (Zhu & Beroza, 2019)
+#   EQTransformer: smousavi05/EQTransformer core/trainer.py and core/EqT_utils.py (Mousavi et al., 2020)
+#   GPD: Ross et al. (2018), arXiv:1805.01075, Methods
+
+phasenet:
+  model: {phases: PSN, sampling_rate: 100, norm: std}   # outputs P, S, noise (softmax); in_samples 3001
+  window: 3001              # random crop of the 6000-sample window; contains a pick when there is one
+  batch_size: 20            # train.py --batch_size
+  epochs: 100               # train.py --epochs
+  optimizer: {name: Adam, lr: 0.01}        # train.py --optimizer adam, --learning_rate 0.01
+  lr_decay_per_epoch: 0.9   # --decay_rate 0.9 every num_data // batch_size steps = once per epoch
+  early_stopping: null      # none in the original; runs all epochs, keeps the best validation weights
+  loss: cross_entropy       # per sample over P/S/noise; noise target = 1 - P - S
+
+eqtransformer:
+  model: {phases: PS, sampling_rate: 100, norm: std, in_samples: 6000, drop_rate: 0.1}
+  batch_size: 200           # trainer.py batch_size
+  epochs: 200               # trainer.py epochs
+  optimizer: {name: Adam, lr: 1.0e-3}      # EqT_utils.py: Adam(lr=_lr_schedule(0))
+  # _lr_schedule: x0.1 after epoch 20, x1e-2 after 40, x1e-3 after 60, x0.5e-3 after 90.
+  # trainer.py also has ReduceLROnPlateau, but Keras' LearningRateScheduler resets the rate
+  # at every epoch start, so only this schedule acts; it is not added here.
+  lr_steps: [[20, 1.0e-1], [40, 1.0e-2], [60, 1.0e-3], [90, 0.5e-3]]
+  early_stopping: {patience: 12}           # trainer.py patience, on validation loss
+  loss_weights: [0.05, 0.40, 0.55]         # detection, P, S (trainer.py signature)
+  coda_ratio: 0.4           # detection = P to S + coda_ratio * (S - P) (trainer.py, EqT_utils.py)
+
+gpd:
+  model: {phases: PSN, sampling_rate: 100}  # class order P, S, noise -> channels GPD_P, GPD_S, GPD_N
+  window: 400               # 4 s, centred on the pick (P and S) or on a sample with no arrival (noise)
+  noise_margin: 0.01        # noise window: P and S labels below this over the whole 400 samples
+  batch_size: 480           # paper: mini-batches of 480
+  epochs: 100               # paper: not given (best was epoch 3); upper limit, early stopping ends it
+  optimizer: {name: Adam, lr: 1.0e-3}      # paper: Adam, rate not given; 1e-3 is the Keras default
+  early_stopping: {patience: 5}            # paper: stop when validation loss has not decreased in 5 epochs
+  loss: cross_entropy       # classes drawn with equal probability, as the paper's 1.5 M / 1.5 M / 1.5 M
+  # Not reproduced: the paper's 2 Hz high-pass filter (annotate doesn't filter either).
+
+# Added 2026-12-01 (Reviewer 1: attention / multiscale U-Net pickers [23], [24] under a common
+# protocol). Not in SeisBench: PyTorch ports in models/arru.py and models/epick.py, from the
+# authors' code (sources and deviations in those files).
+arru:
+  # github.com/tso1257771/Attention-Recurrent-Residual-U-Net-for-earthquake-detection,
+  # P02_train_codes/P01_Unet_train_gpus_STEAD.py, code_tools/model/opt_model_gpus.py
+  model: {in_samples: 2001}
+  window: 2001              # crop of the 6000-sample window around a random arrival (as PhaseNet)
+  batch_size: 20            # batch_size_per_replica 20
+  epochs: 300               # train_epoch 300
+  optimizer: {name: RAdam, lr: 1.0e-4, eps: 1.0e-7}    # tfa RectifiedAdam defaults: betas 0.9/0.999, eps 1e-7
+  # tfa RectifiedAdam(total_steps, warmup_proportion=0.1, min_lr=1e-6): per step, linear warm-up
+  # from 0 to lr over 10 % of the steps of `epochs`, then linear decay to min_lr.
+  warmup_proportion: 0.1
+  min_lr: 1.0e-6
+  early_stopping: {patience: 20}   # code: not_improve_patience 20 only asks interactively (2026-12-01)
+  loss: cross_entropy_sum_time     # CE per sample over P/S/noise, summed over time, mean over the batch
+
+epick:
+  # github.com/srivastavaresearchgroup/EPick, Train/train.py, Train/epick_model.py
+  model: {in_samples: 6000}
+  batch_size: 20            # not given in the paper or code (code default 1); chosen 2026-12-01
+  epochs: 100               # not given; chosen 2026-12-01
+  optimizer: {name: Adam, lr: 1.0e-4, eps: 1.0e-8}     # AdamOptimizer defaults
+  lr_decay: {every_steps: 10000, rate: 0.9}            # exponential_decay, staircase
+  weight_decay: 5.0e-4      # loss + 5e-4 * sum(w^2) / 2 over conv kernels (code's l2_loss)
+  early_stopping: {patience: 10}   # chosen 2026-12-01
+  loss: cross_entropy       # softmax CE mean over batch and samples; Gaussian targets (2026-12-01; the code's one-hot labels lose P)

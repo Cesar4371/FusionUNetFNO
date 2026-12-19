@@ -1,0 +1,229 @@
+# FusionUNetFNO training configuration.
+# Values copied from the first submission's training notebook on 2026-11-02 unless noted.
+# Dataset paths may start with "~" (utils/config.load_config expands it); SeisBench downloads to ~/.seisbench/datasets.
+# Floats need a dot for PyYAML (write 2.0e-3, not 2e-3).
+
+seed: 42                      # SeismoDataset rng (default in data/loader.py)
+
+model:
+  variant: 12                 # key of `variants` below
+  ablation: full              # key of `ablations` below
+  input_channels: 3
+  modes: 16
+  fs0: 100.0
+  f_max: 20.0
+  nyq_frac: 0.8
+  df_knot: 0.25
+  use_aux_head: false         # design choice, confirmed 2026-11-20: no_aux_head 0.01127 beat no_aux_modes_auto 0.01173; `aux_head` puts it back
+
+variants:                     # base_ch / GroupNorm groups
+  16: {base_ch: 16, base_norm: 4}
+  12: {base_ch: 12, base_norm: 3}
+  6:  {base_ch: 6,  base_norm: 1}
+
+# FusionUNetFNO arguments of each case; they replace the values in `model`.
+# Parameter counts are in tests/test_model.py, for variant 12.
+ablations:
+  full: {}
+  spec_off: {use_spectral: false}     # the gate stays but can't affect the output
+  gate_off: {use_gate: false}
+  spec_off_matched: {use_spectral: false, use_gate: false, local_width: 6}
+  fufno_0: {hybrid: false}
+  modes_auto: {modes: null}           # one knot every df_knot Hz: 81/41/21 knots
+  anti_alias: {anti_alias: true}
+  aux_head: {use_aux_head: true}      # third output N = max(P, S) added back (reported comparison)
+  no_aux_head: {use_aux_head: false}  # design run: outputs P and S only (now the same as `full`)
+  no_aux_modes_auto: {use_aux_head: false, modes: null}  # design combo: P/S only + auto modes (now = modes_auto)
+  cutoff_low: {f_max: 0.25}           # cutoff case A
+  cutoff_nyquist: {f_max: .inf, nyq_frac: 1.0}   # cutoff case C (case B is `full`)
+  original: {original: true}          # paper's model, models/FU_original.py: first `modes` rFFT bins, no cutoff
+                                      # (build with uc.build_model; only modes and the variant are used)
+
+training:
+  seeds: [42, 43, 44]         # one run per seed; the top-level `seed` keeps the data fixed
+  batch_size: 128
+  epochs: 200                 # 2026-11-11: every design run was still improving at 140-150
+  f_eval: 5                   # 2026-11-11: was 10; patience values count evaluations
+  optimizer:
+    name: AdamW
+    lr: 2.0e-3
+    weight_decay: 0.01
+  scheduler:
+    name: ReduceLROnPlateau
+    mode: min
+    factor: 0.1
+    patience: 2               # evaluations: with f_eval 5 the LR drops after 15 epochs without improvement
+    min_lr: 1.0e-5
+  early_stopping:
+    patience: 6               # 2026-11-11: 6 evaluations = 30 epochs without improvement (was 5 x 10 = 50)
+    min_delta: 0.0            # 2026-11-21: was 1.0e-5, which kept weights from evaluations before the lowest
+                              # loss (12_full-shift_42: epoch 130 instead of 155) and stopped 12_aux_head_42 at 75
+  loss:
+    name: BCEWithLogitsLoss
+    pos_weight: [4, 4, 3]     # P, S, N
+  split:
+    train_frac: 0.85
+
+loader:
+  num_workers: 24             # 2026-11-08: 6 workers were CPU-bound (17 min/epoch, GPU 59 %); 32 cores
+  pin_memory: true
+  persistent_workers: true
+  prefetch_factor_train: 24
+  prefetch_factor_test: 2
+
+data:
+  length: 6000
+  fs: 100
+  sigma: 10
+  poison_prob: 0.15
+  multiple_prob: 0.3
+  noise_prob: 0.4
+  max_multiples: 1
+  p_only_prob: 0.5            # share of multiples that copy only the P wave
+  min_shift: 200              # smallest delay of a multiple, in samples
+  p_only_len: [300, 1500]     # min, max length of a P-only copy, pasted at the end of the window
+  max_samples: 500_000
+  shift:                      # random-shift augmentation, only with runs/train_fufno.py --shift (2026-11-20):
+    prob: 0.5                 # share of windows with picks moved right (STEAD P is at 12-2877 samples, median 699)
+    max: 4500                 # samples, largest shift
+    min_after: 500            # samples the first P (or S) keeps before the window end
+  crop:                       # random crop, only with runs/train_fufno.py / train_baseline.py --crop (2026-11-21):
+    datasets: [CEED, CREW, ETHZ]   # tiled from the trace start, P sat at a fixed place in the window
+                              # (CEED 88 % at 3000-3500, CREW 3000-6000, ETHZ 0 or 5999).
+                              # STEAD traces are one window long: --shift only
+    jitter: 6000              # samples; each window starts anywhere within this of its tiled start, inside the trace
+  tile_offset:                # train/validation windows (2026-11-21); test windows: evaluation.tile_offset
+    ETHZ: [500, 5500]         # every ETHZ P is 60.0 s after the trace start: tiling from the start put it on
+                              # sample 0 (no label) or the last sample of a window
+  pick_merge: 2.0            # s; picks of one phase closer than this are one arrival picked twice (earliest kept)
+  cache_dir: cache            # raw windows (before augmentation) as .npy, written by runs/cache_windows.py;
+                              # null reads the HDF5 files (2026-11-09: HDF5 name lookup was ~95 % of worker time)
+  balance: [0.75, 0.1, 0.1, 0.05]   # STEAD, CEED, CREW, ETHZ (2026-11-08). ETHZ is the limit:
+                                    # 22,626 train / 3,632 val windows -> max_samples up to about 480,000
+  datasets:
+    - name: STEAD
+      hdf5: ~/.seisbench/datasets/stead/merge.hdf5
+      metadata: ~/.seisbench/datasets/stead/merge.csv
+      length: 6000
+      traces: [p_arrival_sample, s_arrival_sample]
+      component_order: ENZ    # stored order; STEAD files do not record it (2026-11-21)
+      cols: [source_magnitude, source_depth_km,
+             [source_latitude, source_longitude, receiver_latitude, receiver_longitude]]
+    - name: CEED
+      hdf5:
+        - ~/.seisbench/datasets/ceed/waveformsnc2005.hdf5
+        - ~/.seisbench/datasets/ceed/waveformsnc2010.hdf5
+        - ~/.seisbench/datasets/ceed/waveformsnc2015.hdf5
+        - ~/.seisbench/datasets/ceed/waveformsnc2020.hdf5
+      metadata:
+        - ~/.seisbench/datasets/ceed/metadatanc2005.csv
+        - ~/.seisbench/datasets/ceed/metadatanc2010.csv
+        - ~/.seisbench/datasets/ceed/metadatanc2015.csv
+        - ~/.seisbench/datasets/ceed/metadatanc2020.csv
+      length: 12000
+      traces: [trace_p_arrival_sample, trace_s_arrival_sample]
+      component_col: trace_component_order   # per trace; every CEED trace is ENZ
+      fs_col: trace_sampling_rate_hz   # all 100 Hz (checked 2026-11-11); kept so a new file is resampled if needed
+      cols: [source_magnitude, source_depth_km, path_ep_distance_km]
+    - name: CREW
+      hdf5:
+        - ~/.seisbench/datasets/crew/waveforms001.hdf5
+        - ~/.seisbench/datasets/crew/waveforms099.hdf5
+        - ~/.seisbench/datasets/crew/waveforms148.hdf5   # official dev: validation
+      metadata:
+        - ~/.seisbench/datasets/crew/metadata001.csv
+        - ~/.seisbench/datasets/crew/metadata099.csv
+        - ~/.seisbench/datasets/crew/metadata148.csv
+      length: 30000
+      traces: [[trace_P_arrival_sample, trace_Pg_arrival_sample, trace_Pn_arrival_sample],
+               [trace_S_arrival_sample, trace_Sg_arrival_sample, trace_Sn_arrival_sample]]   # 2026-11-11: every pick type
+      fs_col: trace_sampling_rate_hz   # all 100 Hz (checked 2026-11-11)
+      component_col: component_order   # per trace: ENZ or 12Z (Z last); 5 traces "134" (no Z) are skipped
+      cols: [source_magnitude, source_depth_km, path_epicentral_distance_deg]
+    - name: ETHZ
+      hdf5: ~/.seisbench/datasets/ethz/waveforms.hdf5
+      metadata: ~/.seisbench/datasets/ethz/metadata.csv
+      length: 6000
+      traces: [[trace_Pg_arrival_sample, trace_Pn_arrival_sample, trace_P_arrival_sample, trace_P1_arrival_sample],
+               [trace_Sg_arrival_sample, trace_Sn_arrival_sample, trace_S1_arrival_sample]]   # 2026-11-11: every pick type except PmP/SmS
+      fs_col: trace_sampling_rate_hz   # 120-500 Hz traces, resampled to data.fs
+      component_order: ZNE    # stored ZNE (HDF5 data_format); reordered to ENZ by SeismoDataset.segment (2026-11-21)
+      cols: [source_magnitude, source_depth_km,
+             [source_latitude_deg, source_longitude_deg, station_latitude_deg, station_longitude_deg]]
+  # Files used only for testing (never for training or validation).
+  # runs/eval_test.py loads them directly; utils/split_audit.py reads this list.
+  held_out:
+    CEED:
+      - ~/.seisbench/datasets/ceed/metadatanc2001.csv
+      - ~/.seisbench/datasets/ceed/metadatanc2017.csv
+      - ~/.seisbench/datasets/ceed/metadatanc2019.csv
+      - ~/.seisbench/datasets/ceed/metadatanc2023.csv
+    CREW:
+      - ~/.seisbench/datasets/crew/metadata010.csv
+    INSTANCE:
+      - ~/.seisbench/datasets/instancecounts/metadata.csv
+
+# Test evaluation, protocol frozen 2026-11-17. Read by runs/eval_test.py only; training ignores it.
+evaluation:
+  sets: [STEAD, CEED, CREW, ETHZ, INSTANCE]   # STEAD, ETHZ: split "test" of data.datasets; the rest: data.held_out files
+  max_windows: 50_000         # per test set, a fixed random subset (rng = top-level seed); null = every window
+  tile_offset:                # test windows only: first window of each trace starts at a fixed offset in [lo, hi] samples
+    ETHZ: [500, 5500]         # (seed + crc32 of the trace key). Every ETHZ P is 60.0 s (6000 samples) after the trace
+                              # start, so P lands at 500-5500 samples (inside the 5 s margin) instead of on the window edge
+                              # (2026-11-18). Training and validation: data.tile_offset (2026-11-21; before, tiled from the start).
+  pick_rule: trigger          # SeisBench picks_from_annotations: on >= thr, off < thr/2, one pick per segment (2026-11-17; was find_peaks with dmin 0.5 s)
+  peak_min: 0.05              # lowest peak height stored; PR curves and AP use thresholds peak_min..pr_max (step 0.01)
+  pr_max: 0.99                # highest threshold of the 0.01 PR-curve grid (0.95 until 2026-11-17)
+  pr_fine: [0.995, 0.999]     # added above pr_max to the PR-curve grid (2026-11-17, GPD chose 0.99)
+  thresholds: [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.95, 0.98, 0.99, 0.995, 0.999]   # chosen per model, run and phase on validation; 0.95-0.99 added 2026-11-17 (GPD chose 0.9, the old top), 0.995 and 0.999 later that day (GPD chose 0.99)
+  select_tol: 0.2             # s, tolerance at which the validation F1 picks the threshold
+  tolerances: [0.1, 0.2, 0.5] # s
+  margins: [5.0, 0.0]         # s at each window edge; 5 s = main table (EQTransformer annotate blinds 500 samples), 0 = every pick
+  batch_size: 128
+  # Two machines (--part K/N of eval_test.py / eval_extra.py infer): each one evaluates the runs it
+  # trained, the same round-robin as `python runs/run_queue.py reported baselines --part K/N`
+  # (runs/plan.yaml unchanged); then `eval_test.py merge` joins the parts.
+  parts:
+    stages: [reported_aug, baselines_aug]   # retrain of 2026-11-22..28; was [reported, baselines] (results/test_eval of 2026-11-18)
+    moved: {12_aux_head_42: 1}  # retrained in part 1 (stage rerun, 2026-11-17); it was part 2. Old stages only, ignored for *_aug
+  # Scores by magnitude / epicentral distance / depth (Reviewer 2), runs/eval_bins.py (2026-12-01).
+  # Reads results/test_eval (clean npz, <set>_stats.csv, thresholds.csv); no new inference.
+  # Edges are lower bounds of each bin; the last bin is open. Windows without metadata
+  # (STEAD noise traces) go to bin "n/a".
+  bins:
+    magnitude: [-.inf, 1.0, 2.0, 3.0, 4.0]
+    distance: [0.0, 10.0, 25.0, 50.0, 100.0, 200.0]    # km
+    depth: [-.inf, 5.0, 10.0, 20.0, 40.0]               # km
+    deg_to_km: {CREW: 111.195}  # CREW stats hold path_epicentral_distance_deg; converted to km
+    margin: 5.0               # s, main table
+    tolerances: [0.2, 0.5]    # s
+  # Tests of the first submission's test notebooks, redone with this protocol by
+  # runs/eval_extra.py (added 2026-11-17). Reported runs only (no pretrained models).
+  # Thresholds: the clean-validation ones of results/test_eval/thresholds.csv.
+  extra:
+    scenarios:                # augmentation cases [poison_prob, multiple_prob, noise_prob] of the first submission
+      cases: [[0.0, 0.0, 0.0], [0.2, 0.0, 0.0], [0.0, 0.2, 0.0], [0.0, 0.0, 0.4],
+              [0.2, 0.2, 0.2], [0.2, 0.2, 0.4], [0.2, 0.4, 0.4], [0.6, 0.6, 0.6]]
+      max_windows: 10_000     # per test set and case (same windows in every case)
+    length:                   # window length in samples, clean data; baselines only where length >= in_samples
+      lengths: [1000, 1500, 2000, 2500, 3000, 3500, 4000, 4500, 5000, 5500, 6000]
+      max_windows: 5_000      # per test set and length
+      margins: [0.0]          # s; 5 s would leave nothing of a 10 s window
+    overlap:                  # long traces cut into data.length windows with this overlap, curves stacked
+      trace_length: 12_000    # samples; shorter traces are skipped (STEAD has none)
+      overlaps: [0, 100, 500, 1000, 2000, 3000, 4000, 5000, 5900]   # samples; multiples of 10 (GPD step)
+      stacking: [avg, max]    # how overlapping window curves are combined (SeisBench: avg PhaseNet, max EQTransformer)
+      max_traces: 1_000       # per test set
+    examples:                 # data for example-waveform figures (no plots here)
+      per_set: 3              # windows per test set (clean, with a P and an S pick)
+      seed: 42                # runs of this seed are saved
+      models: [16_full-shift-crop, 12_full-shift-crop, 6_full-shift-crop, 12_fufno_0-shift-crop, eqtransformer-shift-crop, phasenet-shift-crop, gpd-shift-crop, arru-shift-crop, epick-shift-crop]   # retrained runs (2026-12-13; untagged names had no weights, so the 2026-11-30 npz have no curves)
+    print_models: [12_full, 16_full, 6_full, eqtransformer, phasenet, gpd]   # rows of the tables eval_extra.py score prints
+  # Test sets that are not in data.datasets: same keys as a data.datasets entry
+  specs:
+    INSTANCE:
+      length: 12000
+      traces: [trace_P_arrival_sample, trace_S_arrival_sample]
+      dt_col: trace_dt_s      # no sampling-rate column; eval_test.py uses 1 / trace_dt_s as fs_col
+      component_order: ZNE    # stored ZNE (HDF5 data_format); reordered to ENZ (2026-11-21)
+      cols: [source_magnitude, source_depth_km, path_ep_distance_km]
